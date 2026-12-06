@@ -60,7 +60,7 @@ case "$result" in
 esac
 # The app asks for these itself on first launch; granting them here just saves the taps.
 for p in READ_MEDIA_AUDIO POST_NOTIFICATIONS; do
-    "$adb" -s "$device" shell pm grant dev.watchmusic "android.permission.$p"
+    "$adb" -s "$device" shell pm grant dev.watchmusic "android.permission.$p" || true
 done
 
 echo

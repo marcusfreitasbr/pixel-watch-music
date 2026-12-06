@@ -45,11 +45,11 @@ if ($toDelete) {
     # so push the list and a script that reads it.
     $tmp = New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) "music-sync-$PID")
     [IO.File]::WriteAllText("$tmp\delete.txt", (($toDelete | ForEach-Object { "$remoteRoot/$_" }) -join "`n") + "`n")
-    [IO.File]::WriteAllText("$tmp\delete.sh", @"
+    [IO.File]::WriteAllText("$tmp\delete.sh", (@"
 while IFS= read -r f; do rm -f "`$f"; done < /data/local/tmp/music-delete.txt
 rm /data/local/tmp/music-delete.txt /data/local/tmp/music-delete.sh
 find $remoteRoot -mindepth 1 -type d -empty -not -path '*/.*' -delete
-"@)
+"@).Replace("`r", "")) # this file is checked out with CRLF on Windows; Android's sh needs LF
     & adb @adb push "$tmp\delete.txt" /data/local/tmp/music-delete.txt | Out-Null
     & adb @adb push "$tmp\delete.sh" /data/local/tmp/music-delete.sh | Out-Null
     & adb @adb shell sh /data/local/tmp/music-delete.sh

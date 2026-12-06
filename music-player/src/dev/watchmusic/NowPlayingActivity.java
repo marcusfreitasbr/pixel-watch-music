@@ -16,6 +16,7 @@ import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -51,6 +52,10 @@ public class NowPlayingActivity extends Activity {
     private AudioManager audio;
     private float crown;
     private boolean shownPlaying;
+    /** Opened right after picking a song: the player may not have it yet, so don't close for a moment. */
+    static final String EXTRA_STARTING = "starting";
+    private static final long START_GRACE_MS = 3000;
+    private long startingAt;
 
     private final Runnable refresh = new Runnable() {
         @Override
@@ -65,6 +70,7 @@ public class NowPlayingActivity extends Activity {
         super.onCreate(savedInstanceState);
         dp = getResources().getDisplayMetrics().density;
         audio = getSystemService(AudioManager.class);
+        if (getIntent().getBooleanExtra(EXTRA_STARTING, false)) startingAt = SystemClock.uptimeMillis();
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -203,9 +209,12 @@ public class NowPlayingActivity extends Activity {
         PlayerService p = PlayerService.instance;
         Library.Track t = p == null ? null : p.current();
         if (t == null) {
-            finish(); // nothing loaded any more (player stopped after idling)
+            boolean starting = PlayerService.loading
+                    || startingAt > 0 && SystemClock.uptimeMillis() - startingAt < START_GRACE_MS;
+            if (!starting) finish(); // nothing loaded any more (player stopped after idling)
             return;
         }
+        startingAt = 0;
         if (!t.title.contentEquals(title.getText())) title.setText(t.title);
         if (t.id != artId) showArt(t);
         if (!t.artist.contentEquals(artist.getText())) artist.setText(t.artist); // runs 4× a second

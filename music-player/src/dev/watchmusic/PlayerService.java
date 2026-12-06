@@ -29,6 +29,8 @@ import android.util.Log;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Plays the library as a queue through MediaPlayer, in a mediaPlayback foreground service.
@@ -50,9 +52,14 @@ public class PlayerService extends Service {
 
     /** The running player, or null. Only touched on the main thread. */
     static PlayerService instance;
+    /** A picked song's list is still being read from the library: Now Playing waits for it. Main thread only. */
+    static boolean loading;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable idleStop = this::stopSelf;
+    // The library is read off the main thread; a newer pick makes an older read's result stale.
+    private final ExecutorService libraryLoader = Executors.newSingleThreadExecutor();
+    private int loadGeneration;
     private List<Library.Track> queue = new ArrayList<>();
     private int index = -1;
     private MediaPlayer player;
@@ -103,15 +110,8 @@ public class PlayerService extends Service {
         startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
         String action = intent == null ? null : intent.getAction();
         if (ACTION_PLAY_TRACK.equals(action)) {
-            // Queue the list the song was picked from: its album, its artist, or all songs.
-            queue = Library.songs(Library.load(this),
-                    intent.getStringExtra(EXTRA_ARTIST), intent.getLongExtra(EXTRA_ALBUM_ID, Library.ANY_ALBUM));
-            if (intent.getBooleanExtra(EXTRA_SHUFFLE, false)) Collections.shuffle(queue); // and start at the top
-            long id = intent.getLongExtra(EXTRA_ID, -1);
-            int i = 0;
-            for (int k = 0; k < queue.size(); k++) if (queue.get(k).id == id) i = k;
-            failures = 0;
-            load(i, true);
+            playTrack(intent);
+            return START_NOT_STICKY;
         } else if (ACTION_TOGGLE.equals(action)) {
             toggle();
         } else if (ACTION_NEXT.equals(action)) {
@@ -119,8 +119,36 @@ public class PlayerService extends Service {
         } else if (ACTION_PREV.equals(action)) {
             previous();
         }
-        if (queue.isEmpty()) stopSelf(); // nothing to play (e.g. restarted with no queue)
+        // Nothing to play (e.g. restarted with no queue), unless a picked song's list is still loading.
+        if (queue.isEmpty() && !loading) stopSelf();
         return START_NOT_STICKY;
+    }
+
+    /** Queues the list the song was picked from (its album, its artist, or all songs) and plays from that song. */
+    private void playTrack(Intent intent) {
+        String artist = intent.getStringExtra(EXTRA_ARTIST);
+        long albumId = intent.getLongExtra(EXTRA_ALBUM_ID, Library.ANY_ALBUM);
+        boolean shuffle = intent.getBooleanExtra(EXTRA_SHUFFLE, false);
+        long id = intent.getLongExtra(EXTRA_ID, -1);
+        int generation = ++loadGeneration;
+        loading = true;
+        libraryLoader.execute(() -> {
+            List<Library.Track> songs = Library.songs(Library.load(this), artist, albumId);
+            handler.post(() -> {
+                if (generation != loadGeneration || instance != this) return; // a newer pick, or stopped
+                loading = false;
+                if (songs.isEmpty()) { // the list was emptied meanwhile: leave what's playing alone
+                    if (queue.isEmpty()) stopSelf();
+                    return;
+                }
+                if (shuffle) Collections.shuffle(songs); // and start at the top
+                int i = 0;
+                for (int k = 0; k < songs.size(); k++) if (songs.get(k).id == id) i = k;
+                queue = songs;
+                failures = 0;
+                load(i, true);
+            });
+        });
     }
 
     // --- State read by the screens ---
@@ -207,8 +235,8 @@ public class PlayerService extends Service {
     }
 
     void seekTo(long ms) {
-        if (prepared) player.seekTo((int) ms);
-        publish();
+        if (prepared) player.seekTo((int) Math.max(0, Math.min(ms, duration())));
+        publish(); // again once the seek lands (OnSeekComplete), with the new position
     }
 
     private void load(int i, boolean play) {
@@ -241,10 +269,19 @@ public class PlayerService extends Service {
                 prepareNext();
             } else if (p == nextPlayer) {
                 nextPrepared = true;
-                if (prepared) player.setNextMediaPlayer(p);
+                if (prepared) {
+                    try {
+                        player.setNextMediaPlayer(p);
+                    } catch (IllegalStateException | IllegalArgumentException e) {
+                        // The current one just ended or failed: onCompletion loads the next song the normal way.
+                        Log.w(TAG, "can't chain the next song", e);
+                        releaseNext();
+                    }
+                }
             }
         });
         mp.setOnCompletionListener(this::onCompletion);
+        mp.setOnSeekCompleteListener(p -> { if (p == player) publish(); });
         mp.setOnErrorListener((p, what, extra) -> {
             Log.w(TAG, "can't play " + t.title + " (" + what + "/" + extra + ")");
             if (p == player) skipBroken();
@@ -425,6 +462,8 @@ public class PlayerService extends Service {
     @Override
     public void onDestroy() {
         instance = null;
+        loading = false;
+        libraryLoader.shutdownNow();
         handler.removeCallbacksAndMessages(null);
         setNoisyReceiver(false);
         audio.abandonAudioFocusRequest(focusRequest);

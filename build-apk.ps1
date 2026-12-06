@@ -47,7 +47,9 @@ $classes = Get-ChildItem -Recurse "$out\classes" -Filter *.class | ForEach-Objec
 if ($LASTEXITCODE) { throw "d8 failed" }
 
 & jar -uMf "$out\base.apk" -C "$out\dex" classes.dex
+if ($LASTEXITCODE) { throw "jar failed" }
 & "$bt\zipalign.exe" -f -p 4 "$out\base.apk" "$out\aligned.apk"
+if ($LASTEXITCODE) { throw "zipalign failed" }
 $apk = "$root\$name$(if ($Release) { '-release' }).apk"
 & "$bt\apksigner.bat" sign @sign --out $apk "$out\aligned.apk"
 if ($LASTEXITCODE) { throw "apksigner failed" }

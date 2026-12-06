@@ -44,10 +44,11 @@ mkdir -p "$out/classes" "$out/dex" "$out/gen"
 "$bt/aapt2" compile --dir "$root/res" -o "$out/res.zip"
 "$bt/aapt2" link -I "$jar" --manifest "$root/AndroidManifest.xml" --java "$out/gen" -o "$out/base.apk" "$out/res.zip"
 
-mapfile -t sources < <(find "$root/src" "$out/gen" -name '*.java')
+# Plain read loops, not mapfile: macOS still ships bash 3.2.
+sources=(); while IFS= read -r f; do sources+=("$f"); done < <(find "$root/src" "$out/gen" -name '*.java')
 javac -encoding UTF-8 -source 11 -target 11 -Xlint:-options -classpath "$jar" -d "$out/classes" "${sources[@]}"
 
-mapfile -t classes < <(find "$out/classes" -name '*.class')
+classes=(); while IFS= read -r f; do classes+=("$f"); done < <(find "$out/classes" -name '*.class')
 "$bt/d8" --release --min-api 33 --lib "$jar" --output "$out/dex" "${classes[@]}"
 
 jar -uMf "$out/base.apk" -C "$out/dex" classes.dex

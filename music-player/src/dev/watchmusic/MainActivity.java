@@ -356,7 +356,7 @@ public class MainActivity extends Activity {
      * Now Playing, and carries on if it was paused.
      */
     private void play(Library.Track t, boolean shuffle) {
-        if (t == null && items.isEmpty()) return; // an emptied album or list: don't stop what's playing
+        if (items.isEmpty()) return; // an emptied album or list: don't stop what's playing
         PlayerService p = PlayerService.instance;
         Library.Track current = p == null ? null : p.current();
         if (shuffle || t == null || current == null || current.id != t.id) {
@@ -367,7 +367,7 @@ public class MainActivity extends Activity {
         } else if (!p.isPlayingOrBuffering()) {
             p.play();
         }
-        startActivity(new Intent(this, NowPlayingActivity.class));
+        startActivity(new Intent(this, NowPlayingActivity.class).putExtra(NowPlayingActivity.EXTRA_STARTING, true));
     }
 
     /** A name on one line at 15sp, shrinking to 12sp before it's cut short. */
@@ -564,6 +564,7 @@ public class MainActivity extends Activity {
             emptyView.setOnClickListener(v -> askForMusic());
         }
         if (albumCover != null) {
+            albumFirst = null; // stays null if the album has gone (all its songs deleted)
             for (Library.Album a : Library.albums(all, artist)) {
                 if (a.id != albumId) continue;
                 albumFirst = a.first;

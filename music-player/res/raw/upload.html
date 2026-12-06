@@ -183,10 +183,12 @@
       <h2 id="dropTitle">Drop songs or album folders</h2>
       <div class="muted">MP3 · M4A · FLAC · AAC · OGG · Opus · WAV</div>
       <div class="buttons">
-        <button class="primary" id="pickFiles">Choose songs</button>
+        <button class="primary" id="pickFiles">Choose files</button>
         <button id="pickFolder">Choose a folder</button>
       </div>
-      <input type="file" id="files" multiple accept="audio/*,.flac,.m4a,.opus,.ogg" hidden>
+      <!-- Extensions, not audio/*: iOS reads audio/* as video and offers Photo Library and Take Video. Same list as
+           UploadServer.TYPES. -->
+      <input type="file" id="files" multiple accept=".mp3,.m4a,.aac,.flac,.ogg,.opus,.wav" hidden>
       <input type="file" id="folder" webkitdirectory hidden>
     </div>
 
@@ -426,9 +428,11 @@ function armDelete(bin, li, a) {
 // --- Choosing files ---
 
 const touch = matchMedia('(hover: none)').matches;
+// iPhone and iPad Safari pick folders since 18.4 (iPadOS says it's a Mac, but has touch points).
+const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 if (touch) {
   $('dropTitle').textContent = 'Add songs to the watch';
-  $('pickFolder').hidden = true; // phones can't pick folders
+  $('pickFolder').hidden = !ios; // Android browsers can't pick folders
 }
 $('pickFiles').onclick = () => $('files').click();
 $('pickFolder').onclick = () => $('folder').click();
@@ -518,7 +522,8 @@ function showOverall(current = 0) {
     if (batch.failed) bits.push(batch.failed + ' failed');
     $('queueTitle').textContent = batch.failed ? 'Finished with problems' : 'All done';
     $('overallLeft').textContent = bits.join(' · ');
-    $('overallRight').textContent = size(batch.sent) + ' in ' + Math.round(secs) + ' s';
+    // Nothing sent (all already there, or all failed): size() would still say "1 MB".
+    $('overallRight').textContent = batch.sent ? size(batch.sent) + ' in ' + Math.round(secs) + ' s' : '';
   }
 }
 
