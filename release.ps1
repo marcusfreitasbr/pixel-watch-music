@@ -1,4 +1,4 @@
-# Builds the Music app with the release key and gathers what a GitHub release needs in dist\:
+# Builds the Pocketless (music) app with the release key and gathers what a GitHub release needs in dist\:
 # music-player.apk and the install scripts.
 #   & .\release.ps1
 # The key comes from RELEASE_KEYSTORE / RELEASE_KEYSTORE_PASS when set (as in CI), otherwise from the files below.

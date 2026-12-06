@@ -49,7 +49,7 @@ device="$ip:$port"
 
 # --- install ---
 echo
-echo "Installing Music..."
+echo "Installing Pocketless..."
 result=$("$adb" -s "$device" install -r music-player.apk 2>&1 || true)
 echo "$result"
 case "$result" in
@@ -64,4 +64,4 @@ for p in READ_MEDIA_AUDIO POST_NOTIFICATIONS; do
 done
 
 echo
-echo "Done: open Music on the watch. You can turn Wireless debugging off again; it uses battery."
+echo "Done: open Pocketless on the watch. You can turn Wireless debugging off again; it uses battery."

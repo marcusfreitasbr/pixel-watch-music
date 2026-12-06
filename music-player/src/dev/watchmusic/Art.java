@@ -53,6 +53,11 @@ final class Art {
         });
     }
 
+    /** Lets songs that had no cover be tried again, e.g. after Add Music may have changed the library. Main thread. */
+    static void forgetMissing() {
+        missing.clear();
+    }
+
     /** A rounded cover in a list or header, with a grey note placeholder until (or unless) art arrives. */
     static void show(ImageView v, Library.Track t, int px) {
         v.setTag(t.id); // the view may be recycled for another album before the art arrives

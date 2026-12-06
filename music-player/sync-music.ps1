@@ -59,7 +59,7 @@ find $remoteRoot -mindepth 1 -type d -empty -not -path '*/.*' -delete
 if ($toPush -or $toDelete) {
     # adb push doesn't fill in tags (artist, album, duration); a volume scan does.
     & adb @adb shell content call --uri content://media --method scan_volume --arg external_primary | Out-Null
-    Write-Host "Synced and indexed. Reopen Music on the watch to see the changes."
+    Write-Host "Synced and indexed. Reopen Pocketless on the watch to see the changes."
 } else {
     Write-Host "Already in sync."
 }

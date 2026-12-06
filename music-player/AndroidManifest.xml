@@ -18,7 +18,7 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
     <application
-        android:label="Music"
+        android:label="Pocketless"
         android:icon="@drawable/ic_launcher">
 
         <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />

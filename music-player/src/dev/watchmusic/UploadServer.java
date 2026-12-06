@@ -29,6 +29,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -54,6 +56,7 @@ final class UploadServer {
     static final int PORT = 8080;
     private static final int MAX_WRONG = 5;
     private static final long LOCKOUT_MS = 30_000;
+    private static final long KEEP_FREE = 100L * 1024 * 1024; // don't fill the watch to the last byte
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Uri AUDIO = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
     private static final Map<String, String> TYPES = Map.of(
@@ -77,6 +80,8 @@ final class UploadServer {
     private long lockedUntil;
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
     private ServerSocket server;
+    /** Open connections, so stop() can cut off an upload that's still arriving. */
+    private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
 
     UploadServer(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -98,7 +103,10 @@ final class UploadServer {
         synchronized (this) {
             long now = SystemClock.elapsedRealtime();
             if (now < lockedUntil) throw tooMany(lockedUntil - now);
-            if (code.equals(given)) return;
+            if (code.equals(given)) {
+                wrong = 0; // only a run of wrong codes counts, not typos spread over a session
+                return;
+            }
             if (++wrong < MAX_WRONG) throw new HttpError(403, "Wrong code");
             wrong = 0;
             fresh = code = newCode();
@@ -123,10 +131,17 @@ final class UploadServer {
         t.start();
     }
 
+    /** Stops listening and closes every open connection, so an upload in progress ends (and is cleaned up) too. */
     void stop() {
         try {
             if (server != null) server.close();
         } catch (IOException ignored) {
+        }
+        for (Socket s : clients) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+            }
         }
         pool.shutdownNow();
     }
@@ -135,8 +150,9 @@ final class UploadServer {
         while (!server.isClosed()) {
             try {
                 Socket s = server.accept();
+                clients.add(s);
                 pool.execute(() -> handle(s));
-            } catch (IOException e) {
+            } catch (IOException | java.util.concurrent.RejectedExecutionException e) {
                 break; // closed by stop()
             }
         }
@@ -161,9 +177,9 @@ final class UploadServer {
             int q = target.indexOf('?');
             String route = request[0] + " " + (q < 0 ? target : target.substring(0, q));
             Map<String, String> query = parseQuery(q < 0 ? "" : target.substring(q + 1));
-            long length = Long.parseLong(headers.getOrDefault("content-length", "0"));
 
             try {
+                long length = contentLength(headers.get("content-length"));
                 if (route.equals("GET /")) {
                     respond(out, 200, "text/html; charset=utf-8", page());
                     return;
@@ -175,7 +191,7 @@ final class UploadServer {
                     case "GET /api/songs": json = songs(); break;
                     case "GET /api/has": json = "{\"has\":" + has(query.get("path")) + "}"; break;
                     case "POST /api/upload": json = upload(in, length, query.get("path")); break;
-                    case "POST /api/delete": json = delete(new String(readBody(in, length), StandardCharsets.UTF_8)); break;
+                    case "POST /api/delete": json = delete(new String(readBody(in, Math.max(0, length)), StandardCharsets.UTF_8)); break;
                     default: throw new HttpError(404, "Not found");
                 }
                 respond(out, 200, "application/json", json.getBytes(StandardCharsets.UTF_8));
@@ -185,7 +201,20 @@ final class UploadServer {
             }
         } catch (Exception e) {
             Log.w(PlayerService.TAG, "upload server", e);
+        } finally {
+            clients.remove(socket);
         }
+    }
+
+    /** The Content-Length header, or -1 when there's none. */
+    private static long contentLength(String header) throws HttpError {
+        if (header == null) return -1;
+        try {
+            long n = Long.parseLong(header.trim());
+            if (n >= 0) return n;
+        } catch (NumberFormatException ignored) {
+        }
+        throw new HttpError(400, "Bad Content-Length");
     }
 
     private static String readLine(InputStream in) throws IOException {
@@ -246,6 +275,7 @@ final class UploadServer {
                     .append(",\"title\":").append(quote(t.title))
                     .append(",\"artist\":").append(quote(t.artist))
                     .append(",\"album\":").append(quote(t.album))
+                    .append(",\"albumId\":").append(t.albumId)
                     .append(",\"number\":").append(t.number)
                     .append(",\"duration\":").append(t.durationMs).append('}');
         }
@@ -282,6 +312,11 @@ final class UploadServer {
         String name = t[1];
         String mime = TYPES.get(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
         if (mime == null) throw new HttpError(415, "Not a music file: " + name);
+        // The body is streamed straight to the file, so its size must be known up front.
+        if (length < 0) throw new HttpError(411, "Missing Content-Length");
+        if (length == 0) throw new HttpError(400, "Empty file: " + name);
+        long free = new StatFs(Environment.getExternalStorageDirectory().getPath()).getAvailableBytes();
+        if (length > free - KEEP_FREE) throw new HttpError(507, "Not enough space on the watch for " + name);
 
         listener.onStatus("Receiving " + name);
         ContentResolver resolver = context.getContentResolver();
@@ -292,22 +327,32 @@ final class UploadServer {
         values.put(MediaStore.MediaColumns.IS_PENDING, 1); // hidden until complete
         Uri uri = resolver.insert(AUDIO, values);
         if (uri == null) throw new HttpError(500, "Couldn't create " + name);
-        try (OutputStream file = resolver.openOutputStream(uri)) {
-            byte[] buf = new byte[256 * 1024];
-            for (long left = length; left > 0; ) {
-                int n = in.read(buf, 0, (int) Math.min(buf.length, left));
-                if (n < 0) throw new IOException("upload cut short");
-                file.write(buf, 0, n);
-                left -= n;
+        boolean done = false;
+        try {
+            try (OutputStream file = resolver.openOutputStream(uri)) {
+                byte[] buf = new byte[256 * 1024];
+                for (long left = length; left > 0; ) {
+                    int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                    if (n < 0) throw new IOException("upload cut short");
+                    file.write(buf, 0, n);
+                    left -= n;
+                }
             }
-        } catch (IOException e) {
-            resolver.delete(uri, null, null);
-            listener.onStatus("Upload of " + name + " failed");
-            throw e;
+            values.clear();
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0); // publishing it makes MediaStore read the tags
+            resolver.update(uri, values, null, null);
+            done = true;
+        } finally {
+            // Whatever went wrong (cut short, screen closed, no space), don't leave a hidden half-file behind.
+            if (!done) {
+                try {
+                    resolver.delete(uri, null, null);
+                } catch (RuntimeException e) {
+                    Log.w(PlayerService.TAG, "couldn't remove partial upload " + name, e);
+                }
+                listener.onStatus("Upload of " + name + " failed");
+            }
         }
-        values.clear();
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0); // publishing it makes MediaStore read the tags
-        resolver.update(uri, values, null, null);
         listener.onStatus("Added " + name);
         Log.i(PlayerService.TAG, "uploaded " + t[0] + name + " (" + length + " bytes)");
         return "{\"ok\":true}";

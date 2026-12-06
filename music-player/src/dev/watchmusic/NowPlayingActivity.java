@@ -208,7 +208,7 @@ public class NowPlayingActivity extends Activity {
         }
         if (!t.title.contentEquals(title.getText())) title.setText(t.title);
         if (t.id != artId) showArt(t);
-        artist.setText(t.artist);
+        if (!t.artist.contentEquals(artist.getText())) artist.setText(t.artist); // runs 4× a second
         boolean playing = p.isPlayingOrBuffering();
         if (playing != shownPlaying) {
             shownPlaying = playing;

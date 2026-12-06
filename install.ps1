@@ -54,7 +54,7 @@ $device = "${ip}:$port"
 if ((& $adb -s $device get-state 2>$null) -ne 'device') { Fail "Couldn't connect to $device." }
 
 # --- install ---
-Write-Host "`nInstalling Music..."
+Write-Host "`nInstalling Pocketless..."
 $result = & $adb -s $device install -r 'music-player.apk' 2>&1 | Out-String
 Write-Host $result.Trim()
 if ($result -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE') {
@@ -66,5 +66,5 @@ foreach ($p in 'READ_MEDIA_AUDIO', 'POST_NOTIFICATIONS') {
     & $adb -s $device shell pm grant dev.watchmusic "android.permission.$p" | Out-Host
 }
 
-Write-Host "`nDone: open Music on the watch. You can turn Wireless debugging off again; it uses battery." -ForegroundColor Green
+Write-Host "`nDone: open Pocketless on the watch. You can turn Wireless debugging off again; it uses battery." -ForegroundColor Green
 Read-Host 'Press Enter to close'

@@ -6,9 +6,11 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -28,6 +30,8 @@ import android.widget.TextView;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Predicate;
 
 /**
@@ -36,7 +40,8 @@ import java.util.function.Predicate;
  * Tapping a song plays the list it's in. An album's screen leads with its cover, Play and Shuffle.
  */
 public class MainActivity extends Activity {
-    private static final String EXTRA_VIEW = "view", EXTRA_ARTIST = "artist", EXTRA_ALBUM = "album";
+    private static final String EXTRA_VIEW = "view", EXTRA_ARTIST = "artist", EXTRA_ALBUM = "album",
+            EXTRA_ALBUM_ID = "album_id";
     private static final String ARTISTS = "artists", ALBUMS = "albums", SONGS = "songs";
     private static final int ROW = 0, ACTION = 1, TRACK = 2;
     /** Every card of a kind is the same height (dp); long names shrink a little, then end in "…". */
@@ -64,16 +69,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Library queries run here, off the main thread, so a big library doesn't stall the screen. */
+    private static final ExecutorService loader = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private float dp;
     private String view, artist, album; // which level this screen shows; view == null is the top
+    // The album screen's MediaStore id. adb can open one by name alone (--es album ...); reload() then looks it up.
+    private long albumId = Library.ANY_ALBUM;
     private List<Item> items = new ArrayList<>();
     private ListView list;
     private View header, nowPlaying;
     private TextView emptyView, albumTitle, albumArtist, nowPlayingTitle;
     private ImageView albumCover, nowPlayingCover;
     private Library.Track playing, albumFirst;
-    private ScrollFeedbackProvider crownFeedback;
+    private ScrollFeedbackProvider crownFeedback; // null below API 35
+    private static final int ASK_AGAIN = 2; // permission request from the "show all your music" prompt
+    private long askedAt;
     private final BaseAdapter adapter = new BaseAdapter() {
         @Override public int getCount() { return items.size(); }
         @Override public Object getItem(int i) { return items.get(i); }
@@ -114,6 +125,7 @@ public class MainActivity extends Activity {
         view = getIntent().getStringExtra(EXTRA_VIEW);
         artist = getIntent().getStringExtra(EXTRA_ARTIST);
         album = getIntent().getStringExtra(EXTRA_ALBUM);
+        albumId = getIntent().getLongExtra(EXTRA_ALBUM_ID, Library.ANY_ALBUM);
 
         list = new ListView(this);
         list.setBackgroundColor(Color.BLACK);
@@ -201,7 +213,8 @@ public class MainActivity extends Activity {
             @Override public void onScrollStateChanged(AbsListView v, int state) {}
             @Override public void onScroll(AbsListView v, int first, int visible, int total) { shapeRows(); }
         });
-        crownFeedback = ScrollFeedbackProvider.createProvider(list);
+        // ScrollFeedbackProvider is API 35 (Wear OS 6); older watches scroll without the system ticks.
+        if (Build.VERSION.SDK_INT >= 35) crownFeedback = ScrollFeedbackProvider.createProvider(list);
         list.setOnGenericMotionListener((v, e) -> {
             if (e.getAction() != MotionEvent.ACTION_SCROLL
                     || !e.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) return false;
@@ -274,7 +287,7 @@ public class MainActivity extends Activity {
     }
 
     private String screenTitle() {
-        if (view == null) return "Music";
+        if (view == null) return "Pocketless";
         if (ARTISTS.equals(view)) return "Artists";
         if (ALBUMS.equals(view)) return artist != null ? artist : "Albums";
         return "Songs";
@@ -308,13 +321,13 @@ public class MainActivity extends Activity {
             for (Library.Album a : Library.albums(all, artist)) {
                 // All albums: say whose it is. One artist's albums: the year, as that's what tells them apart.
                 String sub = artist == null ? a.artist : a.year > 0 ? String.valueOf(a.year) : count(a.songs, "song");
-                Item item = new Item(a.name, sub, () -> open(SONGS, artist, a.name),
-                        t -> t.album.equals(a.name) && (artist == null || t.artist.equals(artist)));
+                Item item = new Item(a.name, sub, () -> openAlbum(a),
+                        t -> t.albumId == a.id && (artist == null || t.artist.equals(artist)));
                 item.cover = a.first;
                 out.add(item);
             }
         } else {
-            List<Library.Track> songs = Library.songs(all, artist, album);
+            List<Library.Track> songs = Library.songs(all, artist, albumId);
             for (int i = 0; i < songs.size(); i++) {
                 Library.Track s = songs.get(i);
                 Item item = new Item(s.title, s.artist, () -> play(s, false), t -> t.id == s.id);
@@ -331,15 +344,25 @@ public class MainActivity extends Activity {
                 .putExtra(EXTRA_ARTIST, artist).putExtra(EXTRA_ALBUM, album));
     }
 
-    /** Plays this screen's list from {@code t} (or the top), shuffled if asked. The playing song just opens Now Playing. */
+    private void openAlbum(Library.Album a) {
+        startActivity(new Intent(this, MainActivity.class).putExtra(EXTRA_VIEW, SONGS)
+                .putExtra(EXTRA_ARTIST, artist).putExtra(EXTRA_ALBUM, a.name).putExtra(EXTRA_ALBUM_ID, a.id));
+    }
+
+    /**
+     * Plays this screen's list from {@code t} (or the top), shuffled if asked. The song already loaded just opens
+     * Now Playing, and carries on if it was paused.
+     */
     private void play(Library.Track t, boolean shuffle) {
         PlayerService p = PlayerService.instance;
         Library.Track current = p == null ? null : p.current();
         if (shuffle || t == null || current == null || current.id != t.id) {
             startForegroundService(new Intent(this, PlayerService.class)
                     .setAction(PlayerService.ACTION_PLAY_TRACK).putExtra(PlayerService.EXTRA_ID, t == null ? -1 : t.id)
-                    .putExtra(PlayerService.EXTRA_ARTIST, artist).putExtra(PlayerService.EXTRA_ALBUM, album)
+                    .putExtra(PlayerService.EXTRA_ARTIST, artist).putExtra(PlayerService.EXTRA_ALBUM_ID, albumId)
                     .putExtra(PlayerService.EXTRA_SHUFFLE, shuffle));
+        } else if (!p.isPlayingOrBuffering()) {
+            p.play();
         }
         startActivity(new Intent(this, NowPlayingActivity.class));
     }
@@ -363,8 +386,10 @@ public class MainActivity extends Activity {
         if (dy == 0) return;
         if (list.canScrollList(dy)) {
             list.scrollListBy(dy);
-            crownFeedback.onScrollProgress(e.getDeviceId(), e.getSource(), MotionEvent.AXIS_SCROLL, dy);
-        } else {
+            if (crownFeedback != null) {
+                crownFeedback.onScrollProgress(e.getDeviceId(), e.getSource(), MotionEvent.AXIS_SCROLL, dy);
+            }
+        } else if (crownFeedback != null) {
             crownFeedback.onScrollLimit(e.getDeviceId(), e.getSource(), MotionEvent.AXIS_SCROLL, dy < 0);
         }
     }
@@ -503,12 +528,41 @@ public class MainActivity extends Activity {
     }
 
     private void reload() {
-        List<Library.Track> all = Library.load(this);
+        android.content.Context app = getApplicationContext();
+        loader.execute(() -> {
+            List<Library.Track> all = Library.load(app);
+            runOnUiThread(() -> {
+                if (!isDestroyed()) show(all);
+            });
+        });
+    }
+
+    /** Fills the screen from a freshly loaded library. */
+    private void show(List<Library.Track> all) {
+        if (album != null && albumId == Library.ANY_ALBUM) { // opened by name (adb): take the first album so named
+            for (Library.Album a : Library.albums(all, artist)) {
+                if (a.name.equals(album)) { albumId = a.id; break; }
+            }
+        }
         items = buildItems(all);
-        emptyView.setVisibility(view == null && all.isEmpty() ? View.VISIBLE : View.GONE);
+        boolean granted = checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        // Without the permission, Android still shows the app the songs it added itself (Add Music), so the list
+        // can look complete while others are missing: ask whenever it's denied, not only when the list is empty.
+        emptyView.setVisibility(view == null && (all.isEmpty() || !granted) ? View.VISIBLE : View.GONE);
+        if (granted) {
+            emptyView.setText("No music yet.");
+            emptyView.setTextColor(Ui.SECONDARY);
+            emptyView.setOnClickListener(null);
+            emptyView.setClickable(false);
+        } else {
+            // Offer the way back: the dialog, or the app's Settings page once Android won't show the dialog again.
+            emptyView.setText("Tap to show all your music");
+            emptyView.setTextColor(Ui.PINK);
+            emptyView.setOnClickListener(v -> askForMusic());
+        }
         if (albumCover != null) {
             for (Library.Album a : Library.albums(all, artist)) {
-                if (!a.name.equals(album)) continue;
+                if (a.id != albumId) continue;
                 albumFirst = a.first;
                 albumArtist.setText(a.artist);
                 Art.show(albumCover, a.first, px(84));
@@ -517,8 +571,23 @@ public class MainActivity extends Activity {
         adapter.notifyDataSetChanged();
     }
 
+    /** Asks again for the music permission: the system dialog, or the app's Settings page if Android won't show it. */
+    private void askForMusic() {
+        askedAt = SystemClock.uptimeMillis();
+        requestPermissions(new String[] { Manifest.permission.READ_MEDIA_AUDIO }, ASK_AGAIN);
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        boolean denied = results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED;
+        // A denial this fast means no dialog was shown (denied for good): only Settings can grant it now.
+        if (requestCode == ASK_AGAIN && denied && SystemClock.uptimeMillis() - askedAt < 500) {
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", getPackageName(), null)));
+            } catch (android.content.ActivityNotFoundException ignored) {
+            }
+        }
         reload();
     }
 

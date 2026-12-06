@@ -19,3 +19,6 @@ ancs-bridge/
 CLAUDE.md
 PROGRESS.md
 .claude/
+
+# Machine handoff bundle (debug key, Claude memory)
+handoff/

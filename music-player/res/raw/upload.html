@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Watch Music</title>
+<title>Pocketless</title>
 <style>
   :root {
     --bg: #000; --card: #1c1c1e; --fill: #2c2c2e; --line: #38383a;
@@ -154,7 +154,7 @@
   <header id="top" hidden>
     <svg class="watch"><use href="#watch"/></svg>
     <div class="grow">
-      <h1>Watch Music</h1>
+      <h1>Pocketless</h1>
       <div class="storage">
         <div class="meter"><div id="used" style="width:0"></div></div>
         <div class="muted" id="free">&nbsp;</div>
@@ -213,6 +213,12 @@ const $ = id => document.getElementById(id);
 const icon = name => `<svg class="icon"><use href="#${name}"/></svg>`;
 let code = '';
 try { code = sessionStorage.getItem('code') || ''; } catch (e) {}
+// Opened from the watch's QR code: the link ends in #code=1234. Use it, then drop it from the address bar.
+const linked = /[#&]code=(\d{4})\b/.exec(location.hash);
+if (linked) {
+  code = linked[1];
+  history.replaceState(null, '', location.pathname + location.search);
+}
 
 function api(method, path, body) {
   return fetch(path, { method, body, headers: { 'X-Code': code } }).then(async r => {
@@ -357,15 +363,17 @@ function tileColour(name) {
 
 async function loadLibrary() {
   const data = await api('GET', '/api/songs');
+  free = data.free;
   const used = data.total ? (data.total - data.free) / data.total : 0;
   $('used').style.width = (100 * used).toFixed(1) + '%';
   $('free').textContent = size(data.free) + ' free of ' + size(data.total);
 
   const albums = new Map();
   for (const s of data.songs) {
-    const key = s.artist + '\u0000' + s.album;
+    const key = s.albumId; // the watch's own album grouping, so both list the same albums
     if (!albums.has(key)) albums.set(key, { artist: s.artist, album: s.album, songs: [], ms: 0 });
     const a = albums.get(key);
+    if (a.artist !== s.artist) a.artist = 'Various Artists';
     a.songs.push(s);
     a.ms += s.duration;
   }
@@ -455,6 +463,8 @@ async function walk(entry, out) {
 
 const queue = [];
 let busy = false;
+let free = Infinity; // bytes free on the watch, from the last library load
+const KEEP_FREE = 100 * 1024 * 1024; // the watch keeps this much free (UploadServer.KEEP_FREE)
 const batch = { count: 0, done: 0, bytes: 0, sent: 0, added: 0, skipped: 0, failed: 0, start: 0 };
 
 function add(items) {
@@ -526,7 +536,10 @@ async function next() {
       batch.skipped++;
       mark(item, 'done', 'Already there', 'check');
     } else {
+      // Checked here too: the watch refuses a file it has no room for, but only once the upload has started.
+      if (item.file.size > free - KEEP_FREE) throw new Error('Not enough space on the watch');
       await send(item, path);
+      free -= item.file.size;
       batch.added++;
       mark(item, 'done', 'Added', 'check');
     }

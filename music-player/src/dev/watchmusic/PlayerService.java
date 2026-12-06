@@ -38,7 +38,7 @@ public class PlayerService extends Service {
     static final String TAG = "WatchMusic";
     static final String ACTION_PLAY_TRACK = "dev.watchmusic.PLAY_TRACK", ACTION_TOGGLE = "dev.watchmusic.TOGGLE",
             ACTION_NEXT = "dev.watchmusic.NEXT", ACTION_PREV = "dev.watchmusic.PREV";
-    static final String EXTRA_ID = "id", EXTRA_ARTIST = "artist", EXTRA_ALBUM = "album", EXTRA_SHUFFLE = "shuffle";
+    static final String EXTRA_ID = "id", EXTRA_ARTIST = "artist", EXTRA_ALBUM_ID = "album_id", EXTRA_SHUFFLE = "shuffle";
     private static final String CHANNEL = "playback";
     private static final int NOTIFICATION_ID = 1;
     private static final int ART_PX = 256; // the cover handed to the system media controls
@@ -56,7 +56,9 @@ public class PlayerService extends Service {
     private List<Library.Track> queue = new ArrayList<>();
     private int index = -1;
     private MediaPlayer player;
-    private boolean prepared, playWhenReady, resumeOnFocusGain, noisyRegistered;
+    // The following song, prepared while this one plays and chained with setNextMediaPlayer, so albums play gaplessly.
+    private MediaPlayer nextPlayer;
+    private boolean prepared, nextPrepared, playWhenReady, resumeOnFocusGain, noisyRegistered;
     private int failures; // consecutive tracks that wouldn't play, so a bad library can't loop forever
     private MediaSession session;
     private AudioManager audio;
@@ -103,7 +105,7 @@ public class PlayerService extends Service {
         if (ACTION_PLAY_TRACK.equals(action)) {
             // Queue the list the song was picked from: its album, its artist, or all songs.
             queue = Library.songs(Library.load(this),
-                    intent.getStringExtra(EXTRA_ARTIST), intent.getStringExtra(EXTRA_ALBUM));
+                    intent.getStringExtra(EXTRA_ARTIST), intent.getLongExtra(EXTRA_ALBUM_ID, Library.ANY_ALBUM));
             if (intent.getBooleanExtra(EXTRA_SHUFFLE, false)) Collections.shuffle(queue); // and start at the top
             long id = intent.getLongExtra(EXTRA_ID, -1);
             int i = 0;
@@ -210,35 +212,76 @@ public class PlayerService extends Service {
         index = i;
         playWhenReady = play;
         Library.Track t = queue.get(i);
-        player = new MediaPlayer();
-        player.setAudioAttributes(ATTRS);
-        player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
-        MediaPlayer mp = player;
-        player.setOnPreparedListener(p -> {
-            if (p != player) return;
-            prepared = true;
-            if (playWhenReady) start();
-            publish();
+        player = newPlayer(t);
+        if (player == null) handler.post(this::skipBroken);
+        else Log.i(TAG, "loading " + t.artist + " - " + t.title);
+        publish();
+    }
+
+    /**
+     * A player for {@code t}, preparing. It serves as the current player or the next one; the listeners check which
+     * it is when they fire, so a next player that takes over needs no rewiring. Null if the file won't open.
+     */
+    private MediaPlayer newPlayer(Library.Track t) {
+        MediaPlayer mp = new MediaPlayer();
+        mp.setAudioAttributes(ATTRS);
+        mp.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+        mp.setOnPreparedListener(p -> {
+            if (p == player) {
+                prepared = true;
+                if (playWhenReady) start();
+                publish();
+                prepareNext();
+            } else if (p == nextPlayer) {
+                nextPrepared = true;
+                if (prepared) player.setNextMediaPlayer(p);
+            }
         });
-        player.setOnCompletionListener(p -> {
-            failures = 0;
-            if (index + 1 < queue.size()) load(index + 1, true);
-            else load(0, false); // end of the queue: back to the top, paused
-        });
-        player.setOnErrorListener((p, what, extra) -> {
+        mp.setOnCompletionListener(this::onCompletion);
+        mp.setOnErrorListener((p, what, extra) -> {
             Log.w(TAG, "can't play " + t.title + " (" + what + "/" + extra + ")");
-            skipBroken();
+            if (p == player) skipBroken();
+            else if (p == nextPlayer) releaseNext(); // the normal path will try it, and skip it, when it's due
             return true;
         });
         try {
             mp.setDataSource(this, t.uri());
             mp.prepareAsync();
-            Log.i(TAG, "loading " + t.artist + " - " + t.title);
+            return mp;
         } catch (Exception e) {
             Log.w(TAG, "can't open " + t.title, e);
-            handler.post(this::skipBroken);
+            mp.release();
+            return null;
         }
-        publish();
+    }
+
+    /** Gets the following song ready so the current one can hand over to it without a gap. */
+    private void prepareNext() {
+        releaseNext();
+        if (index + 1 < queue.size()) nextPlayer = newPlayer(queue.get(index + 1));
+    }
+
+    private void onCompletion(MediaPlayer p) {
+        if (p != player) return;
+        failures = 0;
+        if (nextPlayer != null && nextPrepared) {
+            // The next player has already started on its own (setNextMediaPlayer): just make it the current one.
+            MediaPlayer done = player;
+            player = nextPlayer;
+            nextPlayer = null;
+            nextPrepared = false;
+            index++;
+            prepared = true;
+            done.release();
+            Library.Track t = current();
+            Log.i(TAG, "gapless " + t.artist + " - " + t.title);
+            publish();
+            prepareNext();
+        } else if (index + 1 < queue.size()) {
+            load(index + 1, true);
+        } else {
+            load(0, false); // end of the queue: back to the top, paused
+        }
     }
 
     private void skipBroken() {
@@ -277,9 +320,16 @@ public class PlayerService extends Service {
     }
 
     private void releasePlayer() {
+        releaseNext();
         if (player != null) player.release();
         player = null;
         prepared = false;
+    }
+
+    private void releaseNext() {
+        if (nextPlayer != null) nextPlayer.release();
+        nextPlayer = null;
+        nextPrepared = false;
     }
 
     private void setNoisyReceiver(boolean on) {
@@ -328,7 +378,7 @@ public class PlayerService extends Service {
         Library.Track t = current();
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_note)
-                .setContentTitle(t == null ? "Music" : t.title)
+                .setContentTitle(t == null ? "Pocketless" : t.title)
                 .setContentText(t == null ? "" : t.artist)
                 .setContentIntent(openNowPlaying())
                 .setOngoing(true)
