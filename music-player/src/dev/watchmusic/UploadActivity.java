@@ -42,6 +42,7 @@ public class UploadActivity extends Activity implements UploadServer.Listener {
     private UploadServer server;
     private ConnectivityManager connectivity;
     private boolean confirming; // the system delete dialog is showing over this screen
+    private boolean serverRunning; // false if the port couldn't be opened: then there's no QR to offer
 
     private final ConnectivityManager.NetworkCallback wifi = new ConnectivityManager.NetworkCallback() {
         @Override
@@ -159,6 +160,7 @@ public class UploadActivity extends Activity implements UploadServer.Listener {
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), wifi);
         try {
             server.start();
+            serverRunning = true;
         } catch (IOException e) {
             Log.w(PlayerService.TAG, "can't start upload server", e);
             status.setText("Can't start: " + e.getMessage());
@@ -174,16 +176,16 @@ public class UploadActivity extends Activity implements UploadServer.Listener {
 
     /** The QR when it's preferred and there's an address to put in it; otherwise the address and code. */
     private void applyView() {
-        boolean qr = preferQr && host != null;
+        boolean qr = preferQr && host != null && serverRunning;
         info.setVisibility(qr ? View.GONE : View.VISIBLE);
         qrPanel.setVisibility(qr ? View.VISIBLE : View.GONE);
     }
 
     /** Redraws the QR for the current address and code; hides it with no Wi-Fi. */
     private void updateQr() {
-        qrButton.setVisibility(host == null ? View.GONE : View.VISIBLE);
+        qrButton.setVisibility(host == null || !serverRunning ? View.GONE : View.VISIBLE);
         applyView();
-        if (host == null) return;
+        if (host == null || !serverRunning) return;
         // The code goes after #, so the browser keeps it to itself: the page reads it and drops it from the address.
         QrCode qr = QrCode.encode("http://" + host + "/#code=" + server.code());
         int quiet = 2; // light modules around it; the white card's padding adds the rest
@@ -257,6 +259,8 @@ public class UploadActivity extends Activity implements UploadServer.Listener {
                 startIntentSenderForResult(request.getIntentSender(), 1, null, 0, 0, 0);
             } catch (IntentSender.SendIntentException e) {
                 Log.w(PlayerService.TAG, "delete confirmation", e);
+                confirming = false; // no dialog came up, so leaving the screen must still stop the server
+                status.setText("Not deleted");
             }
         });
     }

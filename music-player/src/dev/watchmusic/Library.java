@@ -64,7 +64,7 @@ final class Library {
     static final class Album {
         final long id;
         final String name;
-        final int year;
+        int year; // the first year its songs give; 0 if none is tagged
         String artist; // "Various Artists" when the songs disagree
         int songs;
         Track first; // lowest track number: its cover stands for the album
@@ -131,12 +131,14 @@ final class Library {
             if (a == null) map.put(t.albumId, a = new Album(t));
             else if (!a.artist.equals(t.artist)) a.artist = "Various Artists";
             if (t.number < a.first.number) a.first = t;
+            if (a.year == 0) a.year = t.year;
             a.songs++;
         }
         List<Album> out = new ArrayList<>(map.values());
         out.sort(Comparator.<Album, String>comparing(a -> a.name, NAME_ORDER)
                 .thenComparing(a -> a.artist, NAME_ORDER)); // A–Z; same name: by artist
-        if (artist != null) out.sort(Comparator.comparingInt(a -> a.year)); // stable: same year stays A–Z
+        // Oldest first, undated last. The sort is stable, so albums of the same year stay A–Z.
+        if (artist != null) out.sort(Comparator.comparingInt(a -> a.year > 0 ? a.year : Integer.MAX_VALUE));
         return out;
     }
 

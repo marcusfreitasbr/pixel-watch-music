@@ -78,7 +78,8 @@ final class UploadServer {
     private String code; // these three: guarded by this
     private int wrong;
     private long lockedUntil;
-    private final ExecutorService pool = Executors.newFixedThreadPool(4);
+    // Browsers open spare connections ahead of time and leave them idle until the timeout, so keep threads to spare.
+    private final ExecutorService pool = Executors.newFixedThreadPool(16);
     private ServerSocket server;
     /** Open connections, so stop() can cut off an upload that's still arriving. */
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
@@ -151,8 +152,14 @@ final class UploadServer {
             try {
                 Socket s = server.accept();
                 clients.add(s);
-                pool.execute(() -> handle(s));
-            } catch (IOException | java.util.concurrent.RejectedExecutionException e) {
+                try {
+                    pool.execute(() -> handle(s));
+                } catch (java.util.concurrent.RejectedExecutionException e) { // stopped just now
+                    clients.remove(s);
+                    s.close();
+                    break;
+                }
+            } catch (IOException e) {
                 break; // closed by stop()
             }
         }
@@ -176,9 +183,9 @@ final class UploadServer {
             String target = request[1];
             int q = target.indexOf('?');
             String route = request[0] + " " + (q < 0 ? target : target.substring(0, q));
-            Map<String, String> query = parseQuery(q < 0 ? "" : target.substring(q + 1));
 
             try {
+                Map<String, String> query = parseQuery(q < 0 ? "" : target.substring(q + 1));
                 long length = contentLength(headers.get("content-length"));
                 if (route.equals("GET /")) {
                     respond(out, 200, "text/html; charset=utf-8", page());
@@ -196,8 +203,11 @@ final class UploadServer {
                 }
                 respond(out, 200, "application/json", json.getBytes(StandardCharsets.UTF_8));
             } catch (HttpError e) {
-                respond(out, e.status, "application/json",
-                        ("{\"error\":" + quote(e.getMessage()) + "}").getBytes(StandardCharsets.UTF_8));
+                error(out, e.status, e.getMessage());
+            } catch (IOException | RuntimeException e) {
+                // e.g. the disk filled up, or MediaStore refused: say so, if the connection is still there.
+                Log.w(PlayerService.TAG, "upload server: " + route, e);
+                error(out, 500, "The watch couldn't do that (" + e.getClass().getSimpleName() + ")");
             }
         } catch (Exception e) {
             Log.w(PlayerService.TAG, "upload server", e);
@@ -235,14 +245,23 @@ final class UploadServer {
         return body;
     }
 
-    private static Map<String, String> parseQuery(String q) throws IOException {
+    private static Map<String, String> parseQuery(String q) throws IOException, HttpError {
         Map<String, String> map = new HashMap<>();
-        for (String pair : q.split("&")) {
-            int eq = pair.indexOf('=');
-            if (eq > 0) map.put(URLDecoder.decode(pair.substring(0, eq), "UTF-8"),
-                    URLDecoder.decode(pair.substring(eq + 1), "UTF-8"));
+        try {
+            for (String pair : q.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq > 0) map.put(URLDecoder.decode(pair.substring(0, eq), "UTF-8"),
+                        URLDecoder.decode(pair.substring(eq + 1), "UTF-8"));
+            }
+        } catch (IllegalArgumentException e) { // a bad % escape
+            throw new HttpError(400, "Bad query");
         }
         return map;
+    }
+
+    private static void error(OutputStream out, int status, String message) throws IOException {
+        respond(out, status, "application/json",
+                ("{\"error\":" + quote(message) + "}").getBytes(StandardCharsets.UTF_8));
     }
 
     private static void respond(OutputStream out, int status, String type, byte[] body) throws IOException {
@@ -310,7 +329,8 @@ final class UploadServer {
     private String upload(InputStream in, long length, String path) throws HttpError, IOException {
         String[] t = target(path);
         String name = t[1];
-        String mime = TYPES.get(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
+        int dot = name.lastIndexOf('.');
+        String mime = dot <= 0 ? null : TYPES.get(name.substring(dot + 1).toLowerCase(Locale.ROOT));
         if (mime == null) throw new HttpError(415, "Not a music file: " + name);
         // The body is streamed straight to the file, so its size must be known up front.
         if (length < 0) throw new HttpError(411, "Missing Content-Length");
@@ -330,6 +350,7 @@ final class UploadServer {
         boolean done = false;
         try {
             try (OutputStream file = resolver.openOutputStream(uri)) {
+                if (file == null) throw new HttpError(500, "Couldn't write " + name);
                 byte[] buf = new byte[256 * 1024];
                 for (long left = length; left > 0; ) {
                     int n = in.read(buf, 0, (int) Math.min(buf.length, left));

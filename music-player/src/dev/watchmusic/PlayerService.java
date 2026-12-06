@@ -184,11 +184,16 @@ public class PlayerService extends Service {
         playWhenReady = false;
         resumeOnFocusGain = false;
         if (isPlaying()) player.pause();
+        idle();
+        publish();
+    }
+
+    /** Not playing: give up the audio focus and the headphones listener, and let the service go after a while. */
+    private void idle() {
         audio.abandonAudioFocusRequest(focusRequest);
         setNoisyReceiver(false);
         handler.removeCallbacks(idleStop);
         handler.postDelayed(idleStop, IDLE_STOP_MS);
-        publish();
     }
 
     void next() {
@@ -211,6 +216,8 @@ public class PlayerService extends Service {
         releasePlayer();
         index = i;
         playWhenReady = play;
+        resumeOnFocusGain = false;
+        if (!play) idle(); // e.g. the end of the queue: don't hold on to the focus and the service
         Library.Track t = queue.get(i);
         player = newPlayer(t);
         if (player == null) handler.post(this::skipBroken);
@@ -286,7 +293,13 @@ public class PlayerService extends Service {
 
     private void skipBroken() {
         if (++failures < queue.size() && index + 1 < queue.size()) load(index + 1, playWhenReady);
-        else { releasePlayer(); playWhenReady = false; publish(); }
+        else { // nothing left that plays
+            releasePlayer();
+            playWhenReady = false;
+            resumeOnFocusGain = false;
+            idle();
+            publish();
+        }
     }
 
     private void start() {
@@ -314,7 +327,10 @@ public class PlayerService extends Service {
                 }
                 break;
             case AudioManager.AUDIOFOCUS_GAIN:
-                if (resumeOnFocusGain) play();
+                if (resumeOnFocusGain) {
+                    resumeOnFocusGain = false;
+                    play();
+                }
                 break;
         }
     }

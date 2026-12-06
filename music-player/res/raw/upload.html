@@ -165,7 +165,7 @@
   <section id="login" hidden>
     <svg class="watch"><use href="#watch"/></svg>
     <h1>Connect to your watch</h1>
-    <p class="lead">On the watch, open <b>Music&nbsp;›&nbsp;Add&nbsp;Music</b> and enter the code it shows.</p>
+    <p class="lead">On the watch, open <b>Pocketless&nbsp;›&nbsp;Add&nbsp;Music</b> and enter the code it shows.</p>
     <form class="digits" id="digits" autocomplete="off">
       <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 1" autocomplete="one-time-code">
       <input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 2">
@@ -302,17 +302,19 @@ function codeChanged() {
   boxes[0].focus();
 }
 
+let wrongTimer;
+
+// Shakes the boxes. They're emptied at once, so digits typed straight away are kept.
 function wrong() {
   const d = $('digits');
   d.classList.remove('wrong');
   void d.offsetWidth; // restart the shake
   d.classList.add('wrong');
-  setTimeout(() => {
-    d.classList.remove('wrong');
-    boxes.forEach(b => b.value = '');
-    boxes[0].focus();
-    $('go').disabled = true;
-  }, 600);
+  boxes.forEach(b => b.value = '');
+  boxes[0].focus();
+  $('go').disabled = true;
+  clearTimeout(wrongTimer);
+  wrongTimer = setTimeout(() => d.classList.remove('wrong'), 600);
 }
 
 function submit() {
@@ -407,6 +409,7 @@ function armDelete(bin, li, a) {
     }
     clearTimeout(timer);
     li.classList.add('going');
+    bin.disabled = true; // one delete per album, however often it's tapped
     try {
       const r = await api('POST', '/api/delete', a.songs.map(s => s.id).join(','));
       if (r.confirm) toast('Confirm the deletion on the watch.');
@@ -414,6 +417,7 @@ function armDelete(bin, li, a) {
       setTimeout(loadLibrary, r.confirm ? 6000 : 300);
     } catch (e) {
       li.classList.remove('going');
+      bin.disabled = false;
       toast('Couldn’t delete: ' + e.message);
     }
   };
@@ -440,7 +444,13 @@ drop.ondrop = async e => {
   const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
   if (!entries.length) return add([...e.dataTransfer.files].map(f => ({ file: f, path: f.name })));
   const found = [];
-  for (const entry of entries) await walk(entry, found);
+  for (const entry of entries) {
+    try {
+      await walk(entry, found);
+    } catch (err) { // an unreadable file or folder: add the rest
+      toast('Couldn’t read “' + entry.name + '”.');
+    }
+  }
   add(found);
 };
 
@@ -465,13 +475,14 @@ const queue = [];
 let busy = false;
 let free = Infinity; // bytes free on the watch, from the last library load
 const KEEP_FREE = 100 * 1024 * 1024; // the watch keeps this much free (UploadServer.KEEP_FREE)
-const batch = { count: 0, done: 0, bytes: 0, sent: 0, added: 0, skipped: 0, failed: 0, start: 0 };
+// processed: bytes of songs dealt with (sent, skipped or failed), for the bar; sent: bytes actually uploaded, for speed.
+const batch = { count: 0, done: 0, bytes: 0, processed: 0, sent: 0, added: 0, skipped: 0, failed: 0, start: 0 };
 
 function add(items) {
   const skipped = items.length;
   items = items.filter(i => AUDIO.test(i.path)).sort((a, b) => a.path.localeCompare(b.path));
   if (!items.length) return toast(skipped ? 'No music files there.' : 'Nothing to add.');
-  if (!busy) Object.assign(batch, { count: 0, done: 0, bytes: 0, sent: 0, added: 0, skipped: 0, failed: 0, start: Date.now() });
+  if (!busy) Object.assign(batch, { count: 0, done: 0, bytes: 0, processed: 0, sent: 0, added: 0, skipped: 0, failed: 0, start: Date.now() });
   $('queueBox').hidden = false;
   $('clear').hidden = true;
   for (const item of items) {
@@ -492,14 +503,14 @@ function add(items) {
 }
 
 function showOverall(current = 0) {
-  const sent = batch.sent + current;
+  const sent = batch.sent + current, processed = batch.processed + current;
   const secs = Math.max(.001, (Date.now() - batch.start) / 1000);
   const speed = sent / 1e6 / secs;
-  $('overallBar').style.width = batch.bytes ? (100 * sent / batch.bytes) + '%' : '0';
+  $('overallBar').style.width = batch.bytes ? (100 * processed / batch.bytes) + '%' : '0';
   if (busy || queue.length) {
     $('queueTitle').textContent = 'Uploading';
     $('overallLeft').textContent = Math.min(batch.done + 1, batch.count) + ' of ' + batch.count;
-    $('overallRight').textContent = size(Math.max(0, batch.bytes - sent)) + ' left' + (sent ? ' · ' + speed.toFixed(1) + ' MB/s' : '');
+    $('overallRight').textContent = size(Math.max(0, batch.bytes - processed)) + ' left' + (sent ? ' · ' + speed.toFixed(1) + ' MB/s' : '');
   } else {
     const bits = [];
     if (batch.added) bits.push(batch.added + ' added');
@@ -539,6 +550,7 @@ async function next() {
       // Checked here too: the watch refuses a file it has no room for, but only once the upload has started.
       if (item.file.size > free - KEEP_FREE) throw new Error('Not enough space on the watch');
       await send(item, path);
+      batch.sent += item.file.size;
       free -= item.file.size;
       batch.added++;
       mark(item, 'done', 'Added', 'check');
@@ -555,7 +567,7 @@ async function next() {
     mark(item, 'failed', e.message || 'Failed', 'alert');
   }
   batch.done++;
-  batch.sent += item.file.size;
+  batch.processed += item.file.size;
   next();
 }
 
@@ -567,6 +579,7 @@ function send(item, path) {
     xhr.open('POST', '/api/upload?path=' + path);
     xhr.setRequestHeader('X-Code', code);
     xhr.upload.onprogress = e => {
+      if (!e.total) return;
       bar.style.width = (100 * e.loaded / e.total) + '%';
       state.textContent = Math.round(100 * e.loaded / e.total) + '%';
       showOverall(e.loaded);

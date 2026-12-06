@@ -223,7 +223,9 @@ public class MainActivity extends Activity {
         });
         setContentView(list);
 
-        if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        // Asked once, on the top screen; after a denial its "Tap to show all your music" line asks again.
+        if (view == null && savedInstanceState == null
+                && checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {
                     Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.POST_NOTIFICATIONS }, 1);
         }
@@ -354,6 +356,7 @@ public class MainActivity extends Activity {
      * Now Playing, and carries on if it was paused.
      */
     private void play(Library.Track t, boolean shuffle) {
+        if (t == null && items.isEmpty()) return; // an emptied album or list: don't stop what's playing
         PlayerService p = PlayerService.instance;
         Library.Track current = p == null ? null : p.current();
         if (shuffle || t == null || current == null || current.id != t.id) {
